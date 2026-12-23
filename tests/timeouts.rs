@@ -279,6 +279,46 @@ async fn read_timeout_allows_slow_response_body() {
     assert_eq!(body, "012");
 }
 
+#[tokio::test]
+async fn read_timeout_ignores_time_between_reads() {
+    let _ = env_logger::try_init();
+
+    let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
+
+    let client = reqwest::Client::builder()
+        .read_timeout(Duration::from_millis(100))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let url = format!("http://{}/pause", server.addr());
+    let mut res = client.get(&url).send().await.expect("Failed to get");
+    assert_eq!(res.chunk().await.unwrap().unwrap(), "Hello");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(res.chunk().await.expect("read after pause").is_none());
+}
+
+/// Tests that a big [`Duration`] does not overflow the system clock
+/// and instead behaves as if no timeout was set (the request completes normally).
+#[cfg(feature = "blocking")]
+#[test]
+fn big_timeout_duration_does_not_overflow() {
+    let _ = env_logger::try_init();
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::MAX)
+        .build()
+        .unwrap();
+
+    let server = server::http(move |_req| async { http::Response::default() });
+
+    let url = format!("http://{}/max-timeout", server.addr());
+    let res = client.get(&url).send().expect("request should succeed");
+
+    assert!(res.status().is_success());
+}
+
 /// Tests that internal client future cancels when the oneshot channel
 /// is canceled.
 #[cfg(feature = "blocking")]

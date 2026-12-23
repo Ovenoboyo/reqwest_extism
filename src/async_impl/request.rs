@@ -449,6 +449,10 @@ impl RequestBuilder {
 
     /// Send a JSON body.
     ///
+    /// Serializes the value to JSON and sets resulting bytes as the body.
+    ///
+    /// Sets Content-Type header to application/json unless the header is already set.
+    ///
     /// # Optional
     ///
     /// This requires the optional `json` feature enabled.
@@ -464,10 +468,9 @@ impl RequestBuilder {
         if let Ok(ref mut req) = self.request {
             match serde_json::to_vec(json) {
                 Ok(body) => {
-                    if !req.headers().contains_key(CONTENT_TYPE) {
-                        req.headers_mut()
-                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    }
+                    req.headers_mut()
+                        .entry(CONTENT_TYPE)
+                        .or_insert_with(|| HeaderValue::from_static("application/json"));
                     *req.body_mut() = Some(body.into());
                 }
                 Err(err) => error = Some(crate::error::builder(err)),

@@ -11,6 +11,8 @@ use hyper_util::rt::TokioIo;
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
 use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
+#[cfg(feature = "__tls")]
+use tower::ServiceExt;
 use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
 use tower_service::Service;
 
@@ -108,17 +110,6 @@ where {
             #[cfg(target_os = "windows")]
             windows_named_pipe: self.windows_named_pipe,
         };
-
-        #[cfg(unix)]
-        if base_service.unix_socket.is_some() && !base_service.proxies.is_empty() {
-            base_service.proxies = Default::default();
-            log::trace!("unix_socket() set, proxies are ignored");
-        }
-        #[cfg(target_os = "windows")]
-        if base_service.windows_named_pipe.is_some() && !base_service.proxies.is_empty() {
-            base_service.proxies = Default::default();
-            log::trace!("windows_named_pipe() set, proxies are ignored");
-        }
 
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
@@ -418,6 +409,17 @@ where {
         self.verbose.0 = enabled;
     }
 
+    pub(crate) fn set_linger(&mut self, dur: Option<Duration>) {
+        match &mut self.inner {
+            #[cfg(feature = "__native-tls")]
+            Inner::NativeTls(http, _tls) => http.set_linger(dur),
+            #[cfg(feature = "__rustls")]
+            Inner::RustlsTls { http, .. } => http.set_linger(dur),
+            #[cfg(not(feature = "__tls"))]
+            Inner::Http(http) => http.set_linger(dur),
+        }
+    }
+
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "__native-tls")]
@@ -662,7 +664,7 @@ impl ConnectorService {
             }
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { http, tls, .. } => {
-                let mut http = http.clone();
+                let mut http = http;
 
                 // Disable Nagle's algorithm for TLS handshake
                 //
@@ -671,7 +673,7 @@ impl ConnectorService {
                     http.set_nodelay(true);
                 }
 
-                let mut http = hyper_rustls::HttpsConnector::from((http, tls.clone()));
+                let mut http = hyper_rustls::HttpsConnector::from((http, tls));
                 let io = http.call(dst).await?;
 
                 if let hyper_rustls::MaybeHttpsStream::Https(stream) = io {
@@ -760,7 +762,7 @@ impl ConnectorService {
             }
             #[cfg(feature = "__rustls")]
             Inner::RustlsTls { tls, .. } => {
-                let mut http = hyper_rustls::HttpsConnector::from((svc, tls.clone()));
+                let mut http = hyper_rustls::HttpsConnector::from((svc, tls));
                 let io = http.call(dst).await?;
 
                 if let hyper_rustls::MaybeHttpsStream::Https(stream) = io {
@@ -781,7 +783,7 @@ impl ConnectorService {
     }
 
     async fn connect_via_proxy(self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
-        log::debug!("proxy({proxy:?}) intercepts '{dst:?}'");
+        log::debug!("proxy({proxy:?}) intercepts '{:?}'", dst.host());
 
         #[cfg(feature = "socks")]
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
@@ -796,7 +798,7 @@ impl ConnectorService {
         let auth = proxy.basic_auth().cloned();
 
         #[cfg(feature = "__tls")]
-        let misc = proxy.custom_headers().clone();
+        let misc = proxy.custom_headers();
 
         match &self.inner {
             #[cfg(feature = "__native-tls")]
@@ -805,10 +807,13 @@ impl ConnectorService {
                     log::trace!("tunneling HTTPS over proxy");
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let inner =
-                        hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()));
+                        hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()))
+                            .map_err(move |original_err| proxy_connect(&proxy_dst, original_err));
                     // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
+                    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                        proxy.uri().clone(),
+                        inner,
+                    );
                     if let Some(auth) = auth {
                         tunnel = tunnel.with_auth(auth);
                     }
@@ -850,10 +855,13 @@ impl ConnectorService {
 
                     log::trace!("tunneling HTTPS over proxy");
                     let http = http.clone();
-                    let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()));
+                    let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()))
+                        .map_err(move |original_err| proxy_connect(&proxy_dst, original_err));
                     // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
+                    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                        proxy.uri().clone(),
+                        inner,
+                    );
                     if let Some(auth) = auth {
                         tunnel = tunnel.with_auth(auth);
                     }
@@ -888,7 +896,9 @@ impl ConnectorService {
             Inner::Http(_) => (),
         }
 
-        self.connect_with_maybe_proxy(proxy_dst, true).await
+        self.connect_with_maybe_proxy(proxy_dst, true)
+            .await
+            .map_err(|original_err| proxy_connect(proxy.uri(), original_err))
     }
 
     #[cfg(any(unix, target_os = "windows"))]
@@ -899,6 +909,56 @@ impl ConnectorService {
         #[cfg(target_os = "windows")]
         return self.windows_named_pipe.is_some();
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProxyError {
+    pub(crate) url: crate::Url,
+    source: BoxError,
+}
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to connect to proxy ({})", self.url)
+    }
+}
+
+impl std::error::Error for ProxyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+/// Redact credentials before adding the proxy address to the connection error.
+/// For example, report `http://user:secret@proxy:8080` as `http://proxy:8080`.
+/// If the redacted address doesn't parse as a URL, omit the address entirely.
+fn proxy_connect(uri: &http::Uri, source: BoxError) -> BoxError {
+    let url = uri
+        .scheme()
+        .zip(uri.authority())
+        .and_then(|(scheme, authority)| {
+            let host_port = authority.as_str().rsplit('@').next()?;
+            crate::Url::parse(&format!("{scheme}://{host_port}")).ok()
+        });
+    match url {
+        Some(url) => Box::new(ProxyError { url, source }),
+        None => source,
+    }
+}
+
+#[test]
+fn proxy_error_omits_password_suffix_after_unescaped_at() {
+    let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+        .https("http://user:password@secret-suffix@proxy.example:8080")
+        .build();
+    let proxy = matcher
+        .intercept(&"https://example.org/".parse().unwrap())
+        .unwrap();
+    let err = proxy_connect(proxy.uri(), "connection refused".into());
+    assert_eq!(
+        err.to_string(),
+        "failed to connect to proxy (http://proxy.example:8080/)"
+    );
 }
 
 async fn with_timeout<T, F>(f: F, timeout: Option<Duration>) -> Result<T, BoxError>
@@ -926,7 +986,7 @@ impl Service<Uri> for ConnectorService {
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
-        log::debug!("starting new connection: {dst:?}");
+        log::debug!("starting new connection '{:?}'", dst.host());
         let timeout = self.simple_timeout;
 
         // Local transports (UDS, Windows Named Pipes) skip proxies
@@ -984,7 +1044,10 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1001,7 +1064,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1018,13 +1084,18 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStrea
 #[cfg(feature = "__rustls")]
 impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::TcpStream>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1035,13 +1106,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1075,7 +1151,10 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1093,7 +1172,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1112,13 +1194,18 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::UnixStre
 #[cfg(unix)]
 impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::UnixStream>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1130,13 +1217,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1175,7 +1267,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1195,7 +1290,10 @@ impl TlsInfoFactory
             .ok()
             .flatten()
             .and_then(|c| c.to_der().ok());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
     }
 }
 
@@ -1220,13 +1318,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
@@ -1242,13 +1345,18 @@ impl TlsInfoFactory
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        let peer_certificate = self
-            .get_ref()
-            .1
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.to_vec());
-        Some(crate::tls::TlsInfo { peer_certificate })
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
     }
 }
 
