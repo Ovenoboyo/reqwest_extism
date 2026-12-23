@@ -1,6 +1,8 @@
 //! HTTP Cookies
 
-use crate::header::{HeaderValue, SET_COOKIE};
+use crate::header::HeaderValue;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::header::SET_COOKIE;
 use bytes::Bytes;
 use std::convert::TryInto;
 use std::fmt;
@@ -191,6 +193,7 @@ impl CookieStore for Jar {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod service {
     use crate::cookie;
     use http::{Request, Response};

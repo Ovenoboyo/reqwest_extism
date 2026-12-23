@@ -104,6 +104,15 @@ impl Response {
         Ok(Some(self.body.clone()))
     }
 
+    /// Convert the response into a `Stream` of `Bytes` from the body.
+    #[cfg(feature = "stream")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "stream")))]
+    pub fn bytes_stream(self) -> impl futures_core::Stream<Item = crate::Result<Bytes>> {
+        BytesStream {
+            body: (!self.body.is_empty()).then_some(self.body),
+        }
+    }
+
     /// Turn a response into an error if the server returned an error.
     pub fn error_for_status(self) -> crate::Result<Self> {
         let status = self.status();
@@ -132,5 +141,22 @@ impl fmt::Debug for Response {
             .field("status", &self.status())
             .field("headers", self.headers())
             .finish()
+    }
+}
+
+#[cfg(feature = "stream")]
+struct BytesStream {
+    body: Option<Bytes>,
+}
+
+#[cfg(feature = "stream")]
+impl futures_core::Stream for BytesStream {
+    type Item = crate::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.body.take().map(Ok))
     }
 }
